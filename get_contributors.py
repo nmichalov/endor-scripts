@@ -13,25 +13,27 @@ GITHUB_API_URL = "https://api.github.com"
 def parse_args():
     parser = argparse.ArgumentParser(
         description=(
-            "Generate a CSV of unique GitHub users who have committed code to any "
-            "repo in any org the authenticated user belongs to, restricted to the "
-            "last 90 days."
+            "Generate a CSV of unique GitHub users who committed in the last 90 days "
+            "across organization repositories."
         )
     )
-    parser.add_argument(
-        "--token",
-        help="GitHub personal access token. If omitted, will use GITHUB_TOKEN env var.",
-    )
+    parser.add_argument("--token", help="GitHub token (or use GITHUB_TOKEN).")
     parser.add_argument(
         "--output",
         default="github_contributors_last_90_days.csv",
-        help="Output CSV file path (default: github_contributors_last_90_days.csv)",
+        help="Output CSV filename.",
+    )
+    parser.add_argument(
+        "--org",
+        action="append",
+        help="Specify an organization to scan. Can be used multiple times. "
+             "If omitted, script scans all orgs accessible to the user.",
     )
     parser.add_argument(
         "--sleep",
         type=float,
         default=0.0,
-        help="Optional sleep (seconds) between API calls to avoid rate limits.",
+        help="Optional delay between API calls to avoid throttling.",
     )
     return parser.parse_args()
 
@@ -39,180 +41,132 @@ def parse_args():
 def get_token(args):
     token = args.token or os.getenv("GITHUB_TOKEN")
     if not token:
-        print("Error: GitHub token not provided. Use --token or set GITHUB_TOKEN.", file=sys.stderr)
+        print("Error: Token required (--token or GITHUB_TOKEN env var).", file=sys.stderr)
         sys.exit(1)
     return token
 
 
 def github_request(session, method, url, **kwargs):
-    """Wrapper around requests to handle errors and basic rate limiting feedback."""
     resp = session.request(method, url, **kwargs)
+
+    # rate limit protection
     if resp.status_code == 403 and resp.headers.get("X-RateLimit-Remaining") == "0":
-        reset_ts = int(resp.headers.get("X-RateLimit-Reset", "0"))
-        reset_time = datetime.fromtimestamp(reset_ts, tz=timezone.utc)
-        print(
-            f"Rate limit exceeded. Resets at {reset_time.isoformat()}.",
-            file=sys.stderr,
-        )
+        reset = datetime.fromtimestamp(int(resp.headers["X-RateLimit-Reset"]), tz=timezone.utc)
+        print(f"[RATE LIMIT] resets {reset}", file=sys.stderr)
         sys.exit(1)
+
+    # 409: empty/missing commit history
+    if resp.status_code == 409:
+        print(f"[SKIP] 409 on {url} (empty or unavailable repo)", file=sys.stderr)
+        return None
+
     if not resp.ok:
-        print(f"GitHub API error {resp.status_code} for {url}: {resp.text}", file=sys.stderr)
-    resp.raise_for_status()
+        print(f"[ERROR] {resp.status_code}: {url}", file=sys.stderr)
+        resp.raise_for_status()
+
     return resp
 
 
-def get_paginated(session, url, params=None, sleep_sec=0.0):
-    """Generic pagination helper for GitHub REST v3."""
+def get_paginated(session, url, params=None, sleep=0.0):
     params = params or {}
     while url:
         resp = github_request(session, "GET", url, params=params)
+        if resp is None:
+            return
+
         data = resp.json()
         if isinstance(data, list):
-            yield from data
+            for i in data:
+                yield i
         else:
-            # Some endpoints return dicts (we don't use those here, but be defensive)
             yield data
 
-        # Pagination via Link header
-        link = resp.headers.get("Link", "")
+        # pagination
         next_url = None
-        if link:
-            parts = [p.strip() for p in link.split(",")]
-            for p in parts:
-                if 'rel="next"' in p:
-                    start = p.find("<") + 1
-                    end = p.find(">")
-                    next_url = p[start:end]
+        if "Link" in resp.headers:
+            for link in resp.headers["Link"].split(","):
+                if 'rel="next"' in link:
+                    next_url = link[link.find("<")+1 : link.find(">")]
                     break
-        url = next_url
-        params = {}  # after first page, params in URL already
-        if sleep_sec > 0:
-            time.sleep(sleep_sec)
+
+        url, params = next_url, {}
+        if sleep > 0:
+            time.sleep(sleep)
 
 
-def get_user_orgs(session, sleep_sec=0.0):
-    url = f"{GITHUB_API_URL}/user/orgs"
+def get_user_orgs(session, sleep=0.0):
+    print("[INFO] discovering organizations via /user/orgs", file=sys.stderr)
     orgs = []
-    for org in get_paginated(session, url, params={"per_page": 100}, sleep_sec=sleep_sec):
+    for org in get_paginated(session, f"{GITHUB_API_URL}/user/orgs", params={"per_page":100}, sleep=sleep):
         if "login" in org:
             orgs.append(org["login"])
     return orgs
 
 
-def get_org_repos(session, org, sleep_sec=0.0):
-    url = f"{GITHUB_API_URL}/orgs/{org}/repos"
+def get_org_repos(session, org, sleep=0.0):
     repos = []
-    for repo in get_paginated(session, url, params={"per_page": 100, "type": "all"}, sleep_sec=sleep_sec):
-        if "name" in repo:
-            repos.append(repo["name"])
+    for r in get_paginated(session, f"{GITHUB_API_URL}/orgs/{org}/repos",
+                           params={"per_page":100,"type":"all"}, sleep=sleep):
+        if "name" in r:
+            repos.append(r["name"])
     return repos
 
 
-def iso_to_dt(s):
-    # GitHub commit dates are ISO-8601, e.g. "2024-01-01T12:34:56Z"
-    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+def iso_to_dt(s): return datetime.fromisoformat(s.replace("Z","+00:00"))
+def dt_to_iso(dt): return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def dt_to_iso(dt):
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def collect_contributors_last_90_days(session, orgs, sleep_sec=0.0):
-    """
-    Returns a dict:
-      username -> {
-        "orgs": set([...]),
-        "last_commit_date": datetime,
-        "last_commit_repo": "org/repo"
-      }
-
-    Only considers commits in the last 90 days, and only users with at least one
-    such commit will appear in the dict.
-    """
+def collect_contributors(session, orgs, sleep=0.0):
     contributors = {}
-
-    # Compute cutoff (90 days ago, in UTC)
-    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=90)
-    cutoff_iso = dt_to_iso(cutoff_dt)
-    print(f"Considering commits since: {cutoff_iso}", file=sys.stderr)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=90)
+    cutoff_iso = dt_to_iso(cutoff)
 
     for org in orgs:
-        print(f"Processing org: {org}", file=sys.stderr)
-        repos = get_org_repos(session, org, sleep_sec=sleep_sec)
-        print(f"  Found {len(repos)} repos in org {org}", file=sys.stderr)
+        print(f"\n[ORG] {org}", file=sys.stderr)
+        repos = get_org_repos(session, org, sleep=sleep)
+        print(f"  repos: {len(repos)}", file=sys.stderr)
 
         for repo in repos:
-            full_repo = f"{org}/{repo}"
-            print(f"    Processing repo: {full_repo}", file=sys.stderr)
+            print(f"  repo: {org}/{repo}", file=sys.stderr)
+            commit_url = f"{GITHUB_API_URL}/repos/{org}/{repo}/commits"
 
-            params = {"per_page": 100, "since": cutoff_iso}
-            url = f"{GITHUB_API_URL}/repos/{org}/{repo}/commits"
-
-            for commit in get_paginated(session, url, params=params, sleep_sec=sleep_sec):
-                author_obj = commit.get("author")
-                if not author_obj or not author_obj.get("login"):
-                    # Skip commits without a linked GitHub user
+            for c in get_paginated(session, commit_url,
+                                   params={"per_page":100,"since":cutoff_iso}, sleep=sleep):
+                if not c: continue
+                author = c.get("author")
+                if not author or not author.get("login"):
                     continue
 
-                username = author_obj["login"]
+                user = author["login"]
+                commit_info = c["commit"]
+                date = commit_info.get("committer",{}).get("date") or commit_info.get("author",{}).get("date")
+                if not date: continue
 
-                # Date: prefer committer date; fall back to author date
-                commit_info = commit.get("commit", {})
-                committer_info = commit_info.get("committer") or {}
-                author_info = commit_info.get("author") or {}
+                dt = iso_to_dt(date)
+                if dt < cutoff: continue
 
-                date_str = committer_info.get("date") or author_info.get("date")
-                if not date_str:
-                    continue
+                if user not in contributors or dt > contributors[user]["last_commit_date"]:
+                    contributors.setdefault(user, {"orgs":set()})
+                    contributors[user]["last_commit_date"] = dt
+                    contributors[user]["last_commit_repo"] = f"{org}/{repo}"
 
-                commit_dt = iso_to_dt(date_str)
+                contributors[user]["orgs"].add(org)
 
-                # Defensive check in case GitHub returns older commits despite 'since'
-                if commit_dt < cutoff_dt:
-                    continue
-
-                if username not in contributors:
-                    contributors[username] = {
-                        "orgs": set(),
-                        "last_commit_date": commit_dt,
-                        "last_commit_repo": full_repo,
-                    }
-                else:
-                    if commit_dt > contributors[username]["last_commit_date"]:
-                        contributors[username]["last_commit_date"] = commit_dt
-                        contributors[username]["last_commit_repo"] = full_repo
-
-                contributors[username]["orgs"].add(org)
-
-    # Optional extra filter (should be redundant given the checks above)
-    filtered = {
-        u: info
-        for u, info in contributors.items()
-        if info["last_commit_date"] >= cutoff_dt
-    }
-    return filtered
+    return contributors
 
 
-def write_csv(contributors, output_path):
-    fieldnames = [
-        "github_username",
-        "organizations_committed_in",
-        "date_of_last_commit",
-        "repo_of_last_commit",
-    ]
-    with open(output_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for username, info in sorted(contributors.items(), key=lambda x: x[0].lower()):
-            orgs_str = ";".join(sorted(info["orgs"]))
-            last_date_iso = dt_to_iso(info["last_commit_date"])
-            writer.writerow({
-                "github_username": username,
-                "organizations_committed_in": orgs_str,
-                "date_of_last_commit": last_date_iso,
-                "repo_of_last_commit": info["last_commit_repo"],
-            })
+def write_csv(contributors, outfile):
+    with open(outfile,"w",newline="",encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["github_username","organizations_committed_in","date_of_last_commit","repo_of_last_commit"])
+        for user,info in sorted(contributors.items()):
+            w.writerow([
+                user,
+                ";".join(sorted(info["orgs"])),
+                dt_to_iso(info["last_commit_date"]),
+                info["last_commit_repo"],
+            ])
+    print(f"\n[DONE] wrote {len(contributors)} users → {outfile}")
 
 
 def main():
@@ -221,31 +175,19 @@ def main():
 
     session = requests.Session()
     session.headers.update({
-        "Authorization": f"token {token}",
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "github-org-contributors-last-90-days",
+        "Authorization":f"token {token}",
+        "Accept":"application/vnd.github+json",
+        "User-Agent":"commit-activity-scanner"
     })
 
-    # Optional: validate token by hitting /user
-    me = github_request(session, "GET", f"{GITHUB_API_URL}/user").json()
-    print(f"Authenticated as: {me.get('login')}", file=sys.stderr)
+    me = github_request(session,"GET",f"{GITHUB_API_URL}/user").json()
+    print(f"[AUTH] {me.get('login')}", file=sys.stderr)
 
-    orgs = get_user_orgs(session, sleep_sec=args.sleep)
-    if not orgs:
-        print("No organizations found for this user.", file=sys.stderr)
-        sys.exit(0)
+    orgs = args.org or get_user_orgs(session, args.sleep)
+    print(f"[SCAN] orgs = {orgs}", file=sys.stderr)
 
-    print(f"Found organizations: {', '.join(orgs)}", file=sys.stderr)
-
-    contributors = collect_contributors_last_90_days(
-        session,
-        orgs,
-        sleep_sec=args.sleep,
-    )
-
-    print(f"Total unique contributors (last 90 days): {len(contributors)}", file=sys.stderr)
+    contributors = collect_contributors(session, orgs, sleep=args.sleep)
     write_csv(contributors, args.output)
-    print(f"Wrote CSV to {args.output}", file=sys.stderr)
 
 
 if __name__ == "__main__":
