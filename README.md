@@ -1,6 +1,6 @@
 # Scripts Documentation
 
-This directory contains utility scripts for GitHub organization analysis and dependency version comparison.
+This directory contains utility scripts for GitHub and Azure DevOps organization analysis, plus dependency version comparison tools.
 
 ---
 
@@ -80,6 +80,86 @@ asmith,myorg,2024-11-20T09:15:22Z,myorg/backend
 - The token must have `read:org` and `repo` scopes to access organization repositories
 - Empty or unavailable repositories (HTTP 409) are automatically skipped
 - If rate limited, the script exits with information about when the limit resets
+
+---
+
+## get_contributors_azure.py
+
+A command-line tool that scans Azure DevOps organization projects and generates a CSV report of all unique contributors who have committed within the last 90 days.
+
+### Features
+
+- Scans all projects and repositories across specified Azure DevOps organizations
+- Identifies unique contributors based on email address (or name if email unavailable)
+- Tracks the most recent commit date and repository for each contributor
+- Handles Azure DevOps API pagination automatically
+- Includes throttle protection with informative error messages
+- Supports optional delay between API calls to avoid throttling
+
+### Requirements
+
+```bash
+pip install requests
+```
+
+### Usage
+
+```bash
+./get_contributors_azure.py [OPTIONS]
+```
+
+### Options
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--pat PAT` | Azure DevOps Personal Access Token. Can also be set via `AZURE_DEVOPS_PAT` environment variable. | *Required (via flag or env var)* |
+| `--output FILE` | Output CSV filename | `azure_devops_contributors_last_90_days.csv` |
+| `--org ORG` | Azure DevOps organization name (e.g., 'myorg' for dev.azure.com/myorg). Can be specified multiple times for multiple orgs. | *Required* |
+| `--sleep SECONDS` | Delay between API calls (useful to avoid rate limiting) | `0.0` |
+
+### Examples
+
+**Scan a single organization:**
+```bash
+export AZURE_DEVOPS_PAT="your_pat_token_here"
+./get_contributors_azure.py --org myorg
+```
+
+**Scan multiple organizations:**
+```bash
+./get_contributors_azure.py --pat your_pat_token_here --org myorg1 --org myorg2
+```
+
+**Custom output file with throttle protection:**
+```bash
+./get_contributors_azure.py --pat your_pat_token_here --org myorg --output contributors.csv --sleep 0.5
+```
+
+### Output Format
+
+The script generates a CSV file with the following columns:
+
+| Column | Description |
+|--------|-------------|
+| `identity` | The contributor's email address (or name if email is unavailable) |
+| `projects_committed_in` | Semicolon-separated list of projects (org/project format) where the user committed |
+| `date_of_last_commit` | ISO 8601 timestamp of the user's most recent commit |
+| `repo_of_last_commit` | The full path `org/project/repo` where the most recent commit was made |
+
+### Example Output
+
+```csv
+identity,projects_committed_in,date_of_last_commit,repo_of_last_commit
+jdoe@example.com,myorg/ProjectA;myorg/ProjectB,2024-11-15T14:30:00Z,myorg/ProjectA/frontend
+asmith@company.com,myorg/ProjectA,2024-11-20T09:15:22Z,myorg/ProjectA/backend
+```
+
+### Notes
+
+- The PAT must have appropriate permissions to read projects and Git repositories
+- The script uses Azure DevOps REST API versions 7.1-preview.4 (Projects) and 7.1-preview.1 (Git)
+- If throttled (HTTP 429), the script exits with retry information
+- Contributors are identified by email when available, falling back to commit author name
 
 ---
 
@@ -191,6 +271,16 @@ if __name__ == "__main__":
 | Rate limit errors | Use `--sleep 0.5` or higher to slow down requests |
 | 404 errors | Verify your token has access to the specified organizations |
 | Missing contributors | Ensure commits have associated GitHub accounts (not just git emails) |
+
+### get_contributors_azure.py
+
+| Issue | Solution |
+|-------|----------|
+| "Error: Azure DevOps PAT not provided" | Set `AZURE_DEVOPS_PAT` env var or use `--pat` flag |
+| HTTP 429 throttling errors | Use `--sleep 0.5` or higher to slow down requests |
+| Authentication errors | Verify your PAT has Code (Read) and Project and Team (Read) permissions |
+| Missing contributors | Some commits may not have email addresses; script falls back to author name |
+| "Error: argument --org is required" | The `--org` flag is mandatory; specify at least one organization |
 
 ### version_comparison.py
 
