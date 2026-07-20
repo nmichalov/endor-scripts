@@ -1,6 +1,6 @@
 # Scripts Documentation
 
-This directory contains utility scripts for GitHub and Azure DevOps organization analysis, plus dependency version comparison tools.
+This directory contains utility scripts for GitHub and Azure DevOps organization analysis, Endor Labs API reporting, and dependency version comparison tools.
 
 ---
 
@@ -163,6 +163,146 @@ asmith@company.com,myorg/ProjectA,2024-11-20T09:15:22Z,myorg/ProjectA/backend
 
 ---
 
+## endor_findings_to_sarif.py
+
+A command-line tool that generates a SARIF 2.1.0 report from all *current* findings for an Endor Labs project, queried directly through the Endor REST API. Unlike `endorctl scan --sarif-file`, this is not tied to a specific scan run — it reflects whatever findings exist for the project right now.
+
+### Features
+
+- Fetches all findings for a project (vulnerabilities, SAST, secrets, containers, etc.) via the Endor Labs API
+- Mirrors the field mapping used by Endor's internal Go SARIF builder, so output is structurally consistent with `endorctl`-generated SARIF
+- Resolves source-code locations from secret/SAST findings across GitHub, GitLab, Bitbucket (Cloud and Data Center), and Azure DevOps blob URLs
+- Skips dismissed findings and findings without a resolvable physical location
+- Maps finding severity to SARIF `level`, and vulnerability CVSS score to SARIF `security-severity`
+- Supports authenticating with a pre-fetched bearer token, or exchanging an API key/secret pair for one
+- One documented simplification: CVSS scoring uses the vulnerability's own `cvss_v3_severity` rather than the tenant's configured CVSS-priority policy, since that requires internal policy-evaluation logic not exposed over the public API
+
+### Requirements
+
+```bash
+pip install requests
+```
+
+### Usage
+
+```bash
+python3 endor_findings_to_sarif.py --project-uuid <UUID> [OPTIONS]
+```
+
+### Options
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--project-uuid UUID` | UUID of the project to report on | *Required* |
+| `--namespace NAMESPACE` | Endor namespace. Can also be set via `ENDOR_NAMESPACE` environment variable. | *Required* |
+| `--token TOKEN` | Endor API bearer token. Can also be set via `ENDOR_TOKEN` environment variable. | *Required if `--key`/`--secret` not set* |
+| `--key KEY` | Endor API key, used to obtain a token if no token is provided. Can also be set via `ENDOR_API_CREDENTIALS_KEY`. | — |
+| `--secret SECRET` | Endor API secret, used to obtain a token if no token is provided. Can also be set via `ENDOR_API_CREDENTIALS_SECRET`. | — |
+| `--api URL` | Endor API base URL. Can also be set via `ENDOR_API_BASE`. | `https://api.endorlabs.com` |
+| `--out FILE` | Output SARIF file path | `findings.sarif.json` |
+
+### Examples
+
+**Using a bearer token:**
+```bash
+export ENDOR_TOKEN="..."
+export ENDOR_NAMESPACE="acme/prod"
+python3 endor_findings_to_sarif.py --project-uuid 3f9e2b1a-... --out findings.sarif.json
+```
+
+**Using an API key/secret pair:**
+```bash
+export ENDOR_NAMESPACE="acme/prod"
+export ENDOR_API_CREDENTIALS_KEY="key_..."
+export ENDOR_API_CREDENTIALS_SECRET="secret_..."
+python3 endor_findings_to_sarif.py --project-uuid 3f9e2b1a-...
+```
+
+### Output Format
+
+A standard SARIF 2.1.0 document (`$schema`, `version`, `runs[0].tool.driver.rules`, `runs[0].results`). Each result's `properties` include Endor-specific metadata such as `findingUuid`, `projectUuid`, `findingUrl`, `cvssScore`/`cvssVector`, EPSS scores, `tags`, and `categories`, so the SARIF can be uploaded to code-scanning tools while retaining a link back to the Endor Labs finding.
+
+### Notes
+
+- Requires network access to the Endor Labs API and the target project's UUID (available in the Endor Labs UI or via `endorctl`)
+- Dismissed findings (via policy exception or manual dismissal) are excluded from the report
+- Container findings currently fall back to a synthetic `/` location, since resolving container layer paths requires the full resolved-dependency graph
+
+---
+
+## endor_downstream_vulns.py
+
+A command-line tool that starts from findings of a given type (e.g. `end_of_life_dependency`) in an Endor Labs project, walks the dependency graph downstream from each affected package, and reports any vulnerabilities found in those downstream dependencies.
+
+### Features
+
+- Seeds a traversal from all findings matching a given `meta.name` (finding type) in a project
+- Builds the project's dependency graph from `DependencyMetadata` and `PackageVersion` resources
+- Performs a breadth-first traversal to find every dependency reachable downstream of each seeded package
+- Cross-references vulnerability findings against the downstream dependency set
+- Extracts CVE identifiers where available, falling back to the finding's advisory name (e.g. GHSA/OSV IDs)
+- Handles pagination, rate limiting (HTTP 429), and transient server errors (500/502/503/504) with exponential backoff
+- Outputs results as JSON (stdout or file) and optionally as CSV
+
+### Requirements
+
+```bash
+pip install requests
+```
+
+### Usage
+
+```bash
+python3 endor_downstream_vulns.py --project-uuid <UUID> --finding-name <FINDING_TYPE> [OPTIONS]
+```
+
+### Options
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--project-uuid UUID` | Project UUID to analyze | *Required* |
+| `--finding-name NAME` | Finding `meta.name` to seed the traversal (e.g. `end_of_life_dependency`) | *Required* |
+| `--namespace NAMESPACE` | Endor namespace. Can also be set via `ENDOR_NAMESPACE` environment variable. | *Required* |
+| `--token TOKEN` | Endor API bearer token. Can also be set via `ENDOR_TOKEN` environment variable. | *Required* |
+| `--api-base URL` | API base URL. Can also be set via `ENDOR_API_BASE`. | `https://api.endorlabs.com` |
+| `--context-type TYPE` | Context type filter | `CONTEXT_TYPE_MAIN` |
+| `--out FILE` | Write JSON results to a file | stdout |
+| `--csv FILE` | Also write CSV results to a file | — |
+| `--max-seed-findings N` | Safety cap on the number of seed findings processed | `10000` |
+
+### Examples
+
+**Find vulnerabilities downstream of end-of-life dependencies:**
+```bash
+export ENDOR_TOKEN="..."
+export ENDOR_NAMESPACE="acme/prod"
+
+python3 endor_downstream_vulns.py \
+    --project-uuid 62aa1cfadfa47d9ccb754d22 \
+    --finding-name end_of_life_dependency \
+    --out results.json \
+    --csv results.csv
+```
+
+### Output Format
+
+JSON output includes traversal metadata (`seed_findings_count`, `seed_dependency_count`, `downstream_dependency_count`, `unresolved_dependency_edges_skipped`) plus a `results` array. CSV output (when `--csv` is passed) contains one row per hit:
+
+| Column | Description |
+|--------|-------------|
+| `package` | The downstream dependency's package name |
+| `advisory` | CVE ID if found, otherwise the finding's advisory/vulnerability name |
+| `finding_name` | The `meta.name` of the vulnerability finding |
+| `severity` | Severity from the vulnerability metadata, if present |
+
+### Notes
+
+- The token must have API access to the namespace and project being queried
+- If no seed dependency nodes resolve (findings' `target_dependency_package_name` doesn't match any `PackageVersion.meta.name` in the project), the script warns and returns empty results
+- REST resource paths are inferred from resource kind (`RESOURCE_PATHS`); if Endor introduces a new resource kind this script needs, add it there
+
+---
+
 ## version_comparison.py
 
 A utility script that compares dependency versions between a parent and child JSON file, identifying any version mismatches where the child's dependency version falls outside the range specified by the parent.
@@ -289,4 +429,24 @@ if __name__ == "__main__":
 | "Error parsing versions" | Check that version strings are valid semver or specifiers |
 | Empty results | Verify JSON files have `spec.unresolved_dependencies` structure |
 | KeyError | Ensure dependencies have `group`, `artifact`, and `version` fields |
+
+### endor_findings_to_sarif.py
+
+| Issue | Solution |
+|-------|----------|
+| "namespace required" | Set `ENDOR_NAMESPACE` env var or use `--namespace` flag |
+| "auth required" | Set `ENDOR_TOKEN`, or both `ENDOR_API_CREDENTIALS_KEY` and `ENDOR_API_CREDENTIALS_SECRET` |
+| "authentication failed" | Verify the API key/secret pair is valid and not expired |
+| SARIF has 0 results | Findings may all be dismissed or lack a resolvable physical location; check the project has active findings |
+| Missing source locations | Location parsing only supports GitHub, GitLab, Bitbucket, and Azure DevOps blob URL formats matching the project's `http_clone_url` |
+
+### endor_downstream_vulns.py
+
+| Issue | Solution |
+|-------|----------|
+| "namespace missing" / "token missing" | Set `ENDOR_NAMESPACE`/`ENDOR_TOKEN` env vars or use `--namespace`/`--token` flags |
+| "No seed dependency nodes were resolved" warning | The seed findings' `target_dependency_package_name` didn't match any `PackageVersion.meta.name` in the project; results will be empty |
+| Empty `results` with nonzero `downstream_dependency_count` | No vulnerability findings currently target any downstream dependency |
+| High `unresolved_dependency_edges_skipped` | Some `DependencyMetadata` entries reference dependency names not present in the project's `PackageVersion` list |
+| `ValueError: Unknown resource kind` | Add the missing resource kind to `RESOURCE_PATHS` in the script |
 
