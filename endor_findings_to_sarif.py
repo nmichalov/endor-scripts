@@ -7,12 +7,7 @@ project, queried directly through the Endor REST API. Unlike `endorctl scan
 --sarif-file`, this is not tied to a specific scan run -- it reflects
 whatever findings exist for the project right now.
 
-Mirrors the field mapping used by the Go SARIF builder at
-src/golang/internal.endor.ai/pkg/util/sarif/sarif_findings.go, with one
-documented simplification: CVSS scoring uses the vulnerability's own
-cvss_v3_severity score rather than the tenant's configured CVSS-priority
-policy (which requires internal policy-evaluation logic not exposed over
-the public API).
+Mirrors the field mapping used by the ENdor SARIF builder
 
 Auth:
   - ENDOR_TOKEN: Bearer token (API key session token), preferred
